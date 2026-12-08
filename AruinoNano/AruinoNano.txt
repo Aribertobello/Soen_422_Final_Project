@@ -1,0 +1,306 @@
+// Light 1 = cross street (vertical), light 2 = corridor (horizontal, where the bike lane and white bike LED are)
+const uint8_t LIGHT1_RED_PIN = 12;
+const uint8_t LIGHT2_RED_PIN = 9;
+const uint8_t LIGHT1_GREEN_PIN = 11;
+const uint8_t LIGHT2_GREEN_PIN = 8;
+const uint8_t LIGHT1_YELLOW_PIN = 10;
+const uint8_t LIGHT2_YELLOW_PIN = 7;
+const uint8_t LIGHT2_BIKE_ROW_PIN = 6;
+
+
+const uint8_t PEDESTRIAN_CROSS_BTN = 5;
+
+const uint8_t TICK_DELAY_MS = 50;
+
+const unsigned long DEFAULT_LIGHT1_GREEN_WINDOW_TICKS = 500; //25 sec
+const unsigned long DEFAULT_LIGHT2_GREEN_WINDOW_TICKS = 500; //25 sec
+
+const unsigned long ALL_RED_WINDOW_TICKS = 20; //1 sec
+const unsigned long LIGHT1_YELLOW_WINDOW_TICKS = 80; //4 sec
+const unsigned long LIGHT2_YELLOW_WINDOW_TICKS = 80; //4 sec
+const unsigned long LIGHT2_BROW_WINDOW_TICKS = 100; //5 sec
+const unsigned long PEDESTRIAN_CROSSING_WINDOW_TICKS = 300; //15 sec
+
+const unsigned long MAX_GREEN_WINDOW_TICKS = 900; //45 sec
+const unsigned long MIN_GREEN_WINDOW_TICKS = 100; //5 sec
+
+//status is streamed to ttgo every N ticks
+const long STATUS_STREAM_TICK_INTERVAL = 4;
+
+unsigned long green_windows[2] = {DEFAULT_LIGHT1_GREEN_WINDOW_TICKS, DEFAULT_LIGHT2_GREEN_WINDOW_TICKS};
+unsigned long state_start_ms = 0;
+uint16_t cycle_id = 0;
+
+unsigned long cycle_ticks = 0;
+unsigned long state_ticks = 0;
+
+uint8_t crossing_requested = 0;
+
+
+char rx_buf[32];
+uint8_t rx_len = 0;
+
+enum TrafficLightState {
+    START,        //0
+    RED_RED,      //1 all red, 1 s, between every phase
+    GREEN_RED,    //2 cross street green
+    YELLOW_RED,   //3 cross street yellow
+    RED_BROW,     //4 bike right of way: white on, corridor car lights off, cross street red
+    RED_GREEN,    //5 corridor green
+    RED_YELLOW,   //6 corridor yellow
+    PED_CROSSING  //7 all red, taken after a RED_RED when the button was pressed
+};
+
+
+TrafficLightState traffic_light_state = START;
+TrafficLightState next_state = RED_RED;
+
+void enter_state(TrafficLightState state) {
+    traffic_light_state = state;
+    state_ticks = 0;
+    state_start_ms = millis();
+    transition_effects(state);
+}
+
+void state_transitions() {
+
+    switch (traffic_light_state) {
+        case START:
+            reset_state();
+            break;
+        case RED_RED:
+            if (state_ticks >= ALL_RED_WINDOW_TICKS) {
+                if (crossing_requested) {
+                    crossing_requested = 0;
+                    enter_state(PED_CROSSING); 
+                    break;
+                }
+                increment_state();
+            }
+            break;
+        case GREEN_RED:
+            if (state_ticks >= green_windows[0]) {
+                increment_state();
+            }
+            break;
+        case YELLOW_RED:
+            if (state_ticks >= LIGHT1_YELLOW_WINDOW_TICKS) {
+                increment_state();
+            }
+            break;
+        case RED_BROW:
+            if (state_ticks >= LIGHT2_BROW_WINDOW_TICKS) {
+                increment_state();
+            }
+            break;
+        case RED_GREEN:
+            if (state_ticks >= green_windows[1]) {
+                increment_state();
+            }
+            break;
+        case RED_YELLOW:
+            if (state_ticks >= LIGHT2_YELLOW_WINDOW_TICKS) {
+               increment_state();
+            }
+            break;
+        case PED_CROSSING:
+            if (state_ticks >= PEDESTRIAN_CROSSING_WINDOW_TICKS) {
+                increment_state();
+            }
+            break;
+        default:
+            reset_state(); 
+            break;
+    }
+}
+
+void reset_state() {
+    cycle_id = 0;
+    cycle_ticks = 0;
+    crossing_requested = 0;
+    green_windows[0] = DEFAULT_LIGHT1_GREEN_WINDOW_TICKS;
+    green_windows[1] = DEFAULT_LIGHT2_GREEN_WINDOW_TICKS;
+
+    enter_state(RED_RED);
+    next_state = GREEN_RED;
+}
+
+void increment_state() {
+    TrafficLightState previous_state = traffic_light_state;
+    enter_state(next_state);
+
+    switch (traffic_light_state) {
+        case RED_RED:
+            if (previous_state == RED_YELLOW) {
+                cycle_id++;
+                cycle_ticks = 0;
+
+                green_windows[0] = DEFAULT_LIGHT1_GREEN_WINDOW_TICKS;
+                green_windows[1] = DEFAULT_LIGHT2_GREEN_WINDOW_TICKS;
+                next_state = GREEN_RED;
+            } else {
+                next_state = RED_BROW;
+            }
+            break;
+        case GREEN_RED:
+            next_state = YELLOW_RED;
+            break;
+        case YELLOW_RED:
+            next_state = RED_RED;
+            break;
+        case RED_BROW:
+            next_state = RED_GREEN;
+            break;
+        case RED_GREEN:
+            next_state = RED_YELLOW;
+            break;
+        case RED_YELLOW:
+            next_state = RED_RED;
+            break;
+        default:
+            reset_state(); //next_state held something the cycle never goes to: start over from all red
+            break;
+    }
+}
+
+void transition_effects(TrafficLightState state) {
+    switch (state) {
+        case RED_RED:
+        case PED_CROSSING: //all red too; written out so it doesn't depend on following a RED_RED
+            digitalWrite(LIGHT1_RED_PIN, HIGH);
+            digitalWrite(LIGHT2_RED_PIN, HIGH);
+            digitalWrite(LIGHT1_GREEN_PIN, LOW);
+            digitalWrite(LIGHT2_GREEN_PIN, LOW);
+            digitalWrite(LIGHT1_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_BIKE_ROW_PIN, LOW);
+            break;
+        case GREEN_RED:
+            digitalWrite(LIGHT1_RED_PIN, LOW);
+            digitalWrite(LIGHT2_RED_PIN, HIGH);
+            digitalWrite(LIGHT1_GREEN_PIN, HIGH);
+            digitalWrite(LIGHT2_GREEN_PIN, LOW);
+            digitalWrite(LIGHT1_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_BIKE_ROW_PIN, LOW);
+            break;
+        case YELLOW_RED:
+            digitalWrite(LIGHT1_RED_PIN, LOW);
+            digitalWrite(LIGHT2_RED_PIN, HIGH);
+            digitalWrite(LIGHT1_GREEN_PIN, LOW);
+            digitalWrite(LIGHT2_GREEN_PIN, LOW);
+            digitalWrite(LIGHT1_YELLOW_PIN, HIGH);
+            digitalWrite(LIGHT2_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_BIKE_ROW_PIN, LOW);
+            break;
+        case RED_BROW: 
+            digitalWrite(LIGHT1_RED_PIN, HIGH);
+            digitalWrite(LIGHT2_RED_PIN, LOW);
+            digitalWrite(LIGHT1_GREEN_PIN, LOW);
+            digitalWrite(LIGHT2_GREEN_PIN, LOW);
+            digitalWrite(LIGHT1_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_BIKE_ROW_PIN, HIGH);
+            break;
+        case RED_GREEN:
+            digitalWrite(LIGHT1_RED_PIN, HIGH);
+            digitalWrite(LIGHT2_RED_PIN, LOW);
+            digitalWrite(LIGHT1_GREEN_PIN, LOW);
+            digitalWrite(LIGHT2_GREEN_PIN, HIGH);
+            digitalWrite(LIGHT1_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_BIKE_ROW_PIN, LOW);
+            break;
+        case RED_YELLOW:
+            digitalWrite(LIGHT1_RED_PIN, HIGH);
+            digitalWrite(LIGHT2_RED_PIN, LOW);
+            digitalWrite(LIGHT1_GREEN_PIN, LOW);
+            digitalWrite(LIGHT2_GREEN_PIN, LOW);
+            digitalWrite(LIGHT1_YELLOW_PIN, LOW);
+            digitalWrite(LIGHT2_YELLOW_PIN, HIGH);
+            digitalWrite(LIGHT2_BIKE_ROW_PIN, LOW);
+            break;
+        default:
+            break;
+    }
+}
+
+void check_ped_button() {
+    if (digitalRead(PEDESTRIAN_CROSS_BTN) == HIGH && traffic_light_state != PED_CROSSING) {
+        crossing_requested = 1;
+    }
+}
+
+void stream_status() {
+    char buf[72];
+    snprintf(buf,
+        sizeof buf,
+        "S,%u,%u,%lu,%lu,%lu,%lu,%lu,%u\n",
+        cycle_id,
+        (unsigned)traffic_light_state,
+        millis() - state_start_ms,
+        DEFAULT_LIGHT1_GREEN_WINDOW_TICKS,
+        DEFAULT_LIGHT2_GREEN_WINDOW_TICKS,
+        green_windows[0],
+        green_windows[1],
+        (unsigned)crossing_requested);
+    Serial.write(buf);
+}
+
+unsigned long clamp_green(unsigned long ticks) {
+    if (ticks < MIN_GREEN_WINDOW_TICKS) return MIN_GREEN_WINDOW_TICKS;
+    if (ticks > MAX_GREEN_WINDOW_TICKS) return MAX_GREEN_WINDOW_TICKS;
+    return ticks;
+}
+
+void handle_line(const char* line) {
+    unsigned int id;
+    unsigned long green1, green2;
+    if (sscanf(line, "G,%u,%lu,%lu", &id, &green1, &green2) != 3) return;
+    if (id != cycle_id) return; //stale, meant for another cycle
+    green_windows[0] = clamp_green(green1);
+    green_windows[1] = clamp_green(green2);
+}
+
+void read_ttgo() {
+    while (Serial.available()) {
+        char c = Serial.read();
+        if (c == '\n') {
+            rx_buf[rx_len] = '\0';
+            handle_line(rx_buf);
+            rx_len = 0;
+        } else if (c == '\r') {
+            continue;
+        } else if (rx_len < sizeof(rx_buf) - 1) {
+            rx_buf[rx_len++] = c;
+        } else {
+            rx_len = 0; //line too long, drop it
+        }
+    }
+}
+
+void setup() {
+    Serial.begin(57600);
+
+    pinMode(LIGHT1_RED_PIN, OUTPUT);
+    pinMode(LIGHT2_RED_PIN, OUTPUT);
+    pinMode(LIGHT1_GREEN_PIN, OUTPUT);
+    pinMode(LIGHT2_GREEN_PIN, OUTPUT);
+    pinMode(LIGHT1_YELLOW_PIN, OUTPUT);
+    pinMode(LIGHT2_YELLOW_PIN, OUTPUT);
+    pinMode(LIGHT2_BIKE_ROW_PIN, OUTPUT);
+    pinMode(PEDESTRIAN_CROSS_BTN, INPUT);
+}
+
+void loop() {
+
+    unsigned long loop_entered_time = millis();
+    state_transitions();
+    check_ped_button();
+    if (cycle_ticks % STATUS_STREAM_TICK_INTERVAL == 0) stream_status();
+    cycle_ticks += 1;
+    state_ticks += 1;
+    read_ttgo();
+    while(millis() - loop_entered_time < TICK_DELAY_MS);
+
+}
